@@ -11,6 +11,10 @@
 #include "common.h"
 #include "../auth/auth.h"
 
+ushort trigger_rumble_mode = 0;
+MODULE_PARM_DESC(trigger_rumble_mode, "(ushort) Trigger rumble mode. 0: pressure, 1: enable, 2: disable.");
+module_param(trigger_rumble_mode, ushort, 0644);
+
 #define GIP_GP_NAME "Microsoft Xbox Controller"
 
 #define GIP_VENDOR_MICROSOFT 0x045e
@@ -26,7 +30,9 @@
 #define GIP_ELITE_SERIES_2_510_FIRMWARE 0x050A
 
 #define GIP_GP_RUMBLE_DELAY msecs_to_jiffies(10)
+#define GIP_GP_RUMBLE_TRIGGER_DELAY msecs_to_jiffies(50)
 #define GIP_GP_RUMBLE_MAX 100
+#define GIP_GP_RUMBLE_TRIGGER_MAX 100
 
 /* button offset from end of packet */
 #define GIP_GP_BTN_SHARE_OFFSET 18
@@ -161,6 +167,11 @@ static void gip_gamepad_send_rumble(struct timer_list *timer)
 	struct gip_gamepad *gamepad = rumble->parent;
 	unsigned long flags;
 
+	//GK: Replicate behaviour from Windows Driver. Disable Rumble effects if battery is low
+	if (gamepad->battery.capacity == POWER_SUPPLY_CAPACITY_LEVEL_LOW) {
+		return;
+	}
+
 	spin_lock_irqsave(&rumble->lock, flags);
 
 	gip_send_rumble(gamepad->client, &rumble->pkt, sizeof(rumble->pkt));
@@ -180,13 +191,24 @@ static int gip_gamepad_queue_rumble(struct input_dev *dev, void *data,
 	if (effect->type != FF_RUMBLE)
 		return 0;
 
+	if (trigger_rumble_mode != 1 && effect->direction == 0x8000) {
+		trigger_rumble_mode = 1;
+	}
+
 	spin_lock_irqsave(&rumble->lock, flags);
 
-	rumble->pkt.left = (mag_left * GIP_GP_RUMBLE_MAX + S16_MAX) / U16_MAX;
-	rumble->pkt.right = (mag_right * GIP_GP_RUMBLE_MAX + S16_MAX) / U16_MAX;
+	/* HACK: direction == 0x8000 means trigger rumble */
+	if (effect->direction == 0x8000) {
+		rumble->pkt.left_trigger = (mag_left * GIP_GP_RUMBLE_TRIGGER_MAX + S16_MAX) / U16_MAX;
+		rumble->pkt.right_trigger = (mag_right * GIP_GP_RUMBLE_TRIGGER_MAX + S16_MAX) / U16_MAX;
+	} else {
+		rumble->pkt.left = (mag_left * GIP_GP_RUMBLE_MAX + S16_MAX) / U16_MAX;
+		rumble->pkt.right = (mag_right * GIP_GP_RUMBLE_MAX + S16_MAX) / U16_MAX;
+	}
 
 	/* delay rumble to work around firmware bug */
 	if (!timer_pending(&rumble->timer))
+		/* send rumble */
 		mod_timer(&rumble->timer, rumble->last + GIP_GP_RUMBLE_DELAY);
 
 	spin_unlock_irqrestore(&rumble->lock, flags);
@@ -386,6 +408,49 @@ static int gip_gamepad_op_input(struct gip_client *client, void *data, u32 len)
 
 	if (len < sizeof(*pkt))
 		return -EINVAL;
+
+	/*
+	* If trigger rumble mode is pressure,
+	* queue trigger rumble here.
+	*/
+	if (trigger_rumble_mode == 0) {
+		struct gip_gamepad_rumble *rumble = &gamepad->rumble;
+		unsigned long flags;
+		u8 pct_l, pct_r;
+		u8 max_main, left_trigger, right_trigger;
+
+		pct_l = (le16_to_cpu(pkt->trigger_left) * GIP_GP_RUMBLE_TRIGGER_MAX + 511) / 1023;
+		pct_r = (le16_to_cpu(pkt->trigger_right) * GIP_GP_RUMBLE_TRIGGER_MAX + 511) / 1023;
+
+		spin_lock_irqsave(&rumble->lock, flags);
+
+		/*
+		* We want to keep the rumbling at the triggers at the maximum
+		* of the weak and strong main rumble.
+		*/
+		max_main = max(rumble->pkt.left, rumble->pkt.right);
+
+		left_trigger = (max_main * pct_l +
+				GIP_GP_RUMBLE_TRIGGER_MAX / 2) /
+				GIP_GP_RUMBLE_TRIGGER_MAX;
+		right_trigger = (max_main * pct_r +
+				GIP_GP_RUMBLE_TRIGGER_MAX / 2) /
+				GIP_GP_RUMBLE_TRIGGER_MAX;
+
+		/* Only queue rumble if the trigger values changed. */
+		if (left_trigger != rumble->pkt.left_trigger ||
+			right_trigger != rumble->pkt.right_trigger) {
+			rumble->pkt.left_trigger = left_trigger;
+			rumble->pkt.right_trigger = right_trigger;
+
+			/* Delay rumble to work around firmware bug. */
+			if (!timer_pending(&rumble->timer))
+				/* send rumble */
+				mod_timer(&rumble->timer, rumble->last + GIP_GP_RUMBLE_TRIGGER_DELAY);
+		}
+
+		spin_unlock_irqrestore(&rumble->lock, flags);
+	}
 
 	buttons = le16_to_cpu(pkt->buttons);
 
