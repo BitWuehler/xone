@@ -11,8 +11,15 @@
 #include "common.h"
 #include "../auth/auth.h"
 
-ushort trigger_rumble_mode = 0;
-MODULE_PARM_DESC(trigger_rumble_mode, "(ushort) Trigger rumble mode. 0: pressure, 1: enable, 2: disable.");
+/* Trigger rumble modes, exported as the trigger_rumble_mode module parameter */
+#define TRIGGER_RUMBLE_DISABLE  0
+#define TRIGGER_RUMBLE_ENABLE   1 /* reserved for a proper trigger rumble implementation */
+#define TRIGGER_RUMBLE_PRESSURE 2 /* derive the trigger motors from trigger pressure and main rumble */
+#define TRIGGER_RUMBLE_HACK     3 /* direction 0x8000 selects the trigger motors */
+
+ushort trigger_rumble_mode = TRIGGER_RUMBLE_DISABLE;
+MODULE_PARM_DESC(trigger_rumble_mode,
+		 "(ushort) Trigger rumble mode. 0: disable, 1: enable (reserved), 2: pressure, 3: hack (direction 0x8000).");
 module_param(trigger_rumble_mode, ushort, 0644);
 
 #define GIP_GP_NAME "Microsoft Xbox Controller"
@@ -191,14 +198,10 @@ static int gip_gamepad_queue_rumble(struct input_dev *dev, void *data,
 	if (effect->type != FF_RUMBLE)
 		return 0;
 
-	if (trigger_rumble_mode != 1 && effect->direction == 0x8000) {
-		trigger_rumble_mode = 1;
-	}
-
 	spin_lock_irqsave(&rumble->lock, flags);
 
-	/* HACK: direction == 0x8000 means trigger rumble */
-	if (effect->direction == 0x8000) {
+	if (trigger_rumble_mode == TRIGGER_RUMBLE_HACK && effect->direction == 0x8000) {
+		/* HACK: direction 0x8000 selects the trigger motors */
 		rumble->pkt.left_trigger = (mag_left * GIP_GP_RUMBLE_TRIGGER_MAX + S16_MAX) / U16_MAX;
 		rumble->pkt.right_trigger = (mag_right * GIP_GP_RUMBLE_TRIGGER_MAX + S16_MAX) / U16_MAX;
 	} else {
@@ -413,7 +416,7 @@ static int gip_gamepad_op_input(struct gip_client *client, void *data, u32 len)
 	* If trigger rumble mode is pressure,
 	* queue trigger rumble here.
 	*/
-	if (trigger_rumble_mode == 0) {
+	if (trigger_rumble_mode == TRIGGER_RUMBLE_PRESSURE) {
 		struct gip_gamepad_rumble *rumble = &gamepad->rumble;
 		unsigned long flags;
 		u8 pct_l, pct_r;
